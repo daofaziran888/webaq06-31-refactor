@@ -42,7 +42,39 @@
         <h4>{{ item.title }}</h4>
         <DossierContent :body="item.body" audience="public" />
       </article>
-      <button class="btn primary" type="button" :disabled="!publicSections.length" @click="issue">签发公开副本</button>
+      <p class="hint">签发须先在下方提交签发办理，预览与下载的独立 HTML 共用同一公开格式。</p>
+    </section>
+    <section aria-label="签发办理">
+      <h3>签发办理</h3>
+      <form class="case-form" @submit.prevent="openCase">
+        <label>本次办理来件编号 <input v-model="caseReference" required placeholder="例如 HD-0911" /></label>
+        <button class="btn primary" type="submit">提交签发办理</button>
+      </form>
+      <p v-if="!dossier.cases.length">本报告还没有签发办理。</p>
+      <article v-for="issueCase in dossierCases" :key="issueCase.id" class="evidence-card">
+        <h4>{{ issueCase.reference }} · {{ caseStates[issueCase.state] }}</h4>
+        <p>主管确认：
+          <span v-if="hasConfirmation(issueCase, 'approvedStatement')">旧版文字可立即出具（已记录）</span>
+          <span v-else>核准说明未记录</span>
+          ；
+          <span v-if="hasConfirmation(issueCase, 'takeoverUpdate')">更新草稿可接办（已记录）</span>
+          <span v-else>更新接办未记录</span>
+        </p>
+        <p v-if="issueCase.state === 'reviewing'">更新复审：剩余 {{ caseReviewPending(dossier, issueCase) }} 条待重新确认。</p>
+        <p v-if="issueCase.state === 'fulfilled' && issueCaseEdition(dossier, issueCase)">
+          本次办理已兑付第 {{ issueCaseEdition(dossier, issueCase)?.number }} 版，可在签发记录下载。
+        </p>
+        <template v-if="issueCase.state === 'open'">
+          <button class="btn" type="button" :disabled="hasConfirmation(issueCase, 'approvedStatement')" @click="record(issueCase.id, 'approvedStatement')">登记核准说明确认</button>
+          <button class="btn" type="button" :disabled="hasConfirmation(issueCase, 'takeoverUpdate')" @click="record(issueCase.id, 'takeoverUpdate')">登记更新接办确认</button>
+          <button class="btn primary" type="button" :disabled="!hasConfirmation(issueCase, 'approvedStatement')" @click="fulfill(issueCase.id)">兑付核准说明</button>
+          <button class="btn primary" type="button" :disabled="!hasConfirmation(issueCase, 'takeoverUpdate')" @click="takeOver(issueCase.id)">交更新复审</button>
+        </template>
+        <template v-else-if="issueCase.state === 'reviewing'">
+          <button class="btn primary" type="button" :disabled="caseReviewPending(dossier, issueCase) > 0" @click="completeReview(issueCase.id)">复审确认并出件</button>
+          <p class="hint">复审确认前本办理不生成版次，档案员领不到文件。</p>
+        </template>
+      </article>
     </section>
     <section aria-label="签发记录">
       <h3>签发记录</h3>
@@ -62,8 +94,23 @@ import { computed, ref, watch } from 'vue'
 import { listRows } from '@/data/local-store'
 import DossierContent from './DossierContent.vue'
 import { publicEditionDocument } from '@/dossier/edition'
-import { addEvidence, archiveEdition, eligibleSections, evidenceKinds, issueEdition, readDossier, saveDossier } from '@/dossier/records'
-import type { Edition, EvidenceKind, Section } from '@/dossier/records'
+import {
+  addEvidence,
+  archiveEdition,
+  caseReviewPending,
+  completeReviewedIssueCase,
+  confirmApprovedStatement,
+  confirmTakeoverUpdate,
+  eligibleSections,
+  evidenceKinds,
+  fulfillIssueCase,
+  issueCaseEdition,
+  openIssueCase,
+  readDossier,
+  saveDossier,
+  takeOverIssueCase,
+} from '@/dossier/records'
+import type { Edition, EvidenceKind, IssueCase, IssueConfirmation, Section } from '@/dossier/records'
 
 const reports = listRows('report')
 const report = ref(String(reports[0]?.['报告编号'] ?? ''))
@@ -71,17 +118,25 @@ const kind = ref<EvidenceKind>('indicator')
 const source = ref('')
 const body = ref('')
 const audience = ref<Section['audience']>('review')
+const caseReference = ref('')
 const dossier = ref(readDossier(report.value))
 const message = ref('')
 const decisions = { pending: '待复核', accepted: '已确认', returned: '已退回' }
+const caseStates: Record<IssueCase['state'], string> = {
+  open: '待办理',
+  reviewing: '更新复审中',
+  fulfilled: '已办结',
+}
 const availableRows = computed(() => listRows(kind.value).filter(row => String(row['报告编号'] ?? '') === report.value))
 const publicSections = computed(() => eligibleSections(dossier.value))
+const dossierCases = computed(() => [...dossier.value.cases].reverse())
 
 watch(kind, () => { source.value = '' })
 watch(report, value => {
   dossier.value = readDossier(value)
   source.value = ''
   body.value = ''
+  caseReference.value = ''
   message.value = ''
 })
 
@@ -91,29 +146,58 @@ function persist(next: typeof dossier.value, status: string) {
   message.value = status
 }
 
+function run(action: () => typeof dossier.value, status: string) {
+  try {
+    persist(action(), status)
+  } catch (error) {
+    message.value = error instanceof Error ? error.message : '操作未保存。'
+  }
+}
+
 function addSection() {
   const row = availableRows.value.find(item => String(item.id) === source.value)
   if (!row) return
-  try {
-    persist(addEvidence(dossier.value, kind.value, row, body.value, audience.value), '材料已加入复核。')
-    body.value = ''
-  } catch (error) {
-    message.value = error instanceof Error ? error.message : '材料未保存。'
-  }
+  run(() => addEvidence(dossier.value, kind.value, row, body.value, audience.value), '材料已加入复核。')
+  body.value = ''
 }
 
 function decide(id: string, decision: Section['decision']) {
   const sectionList = dossier.value.sectionList.map(section => section.id === id ? { ...section, decision } : section)
-  persist({ ...dossier.value, sectionList }, decisions[decision])
+  run(() => ({ ...dossier.value, sectionList }), decisions[decision])
 }
 
-function issue() {
-  const next = issueEdition(dossier.value)
-  persist(next, `第 ${next.sequence} 版已签发。`)
+function hasConfirmation(issueCase: IssueCase, kind: IssueConfirmation['kind']): boolean {
+  return issueCase.confirmations.some(item => item.kind === kind)
+}
+
+function openCase() {
+  run(() => openIssueCase(dossier.value, caseReference.value), '签发办理已提交。')
+  caseReference.value = ''
+}
+
+function record(caseId: string, kind: IssueConfirmation['kind']) {
+  run(
+    () => kind === 'approvedStatement'
+      ? confirmApprovedStatement(dossier.value, caseId)
+      : confirmTakeoverUpdate(dossier.value, caseId),
+    '主管确认已登记。',
+  )
+}
+
+function fulfill(caseId: string) {
+  run(() => fulfillIssueCase(dossier.value, caseId), '核准说明已按冻结范围兑付。')
+}
+
+function takeOver(caseId: string) {
+  run(() => takeOverIssueCase(dossier.value, caseId), '本次申请已交更新复审，复审前不生成版次。')
+}
+
+function completeReview(caseId: string) {
+  run(() => completeReviewedIssueCase(dossier.value, caseId), '更新复审已确认，本次办理已出件。')
 }
 
 function archive(number: number) {
-  persist(archiveEdition(dossier.value, number), `第 ${number} 版已归档。`)
+  run(() => archiveEdition(dossier.value, number), `第 ${number} 版已归档。`)
 }
 
 function download(edition: Edition) {
@@ -134,4 +218,6 @@ function download(edition: Edition) {
 .evidence-form textarea { width: min(38rem, 65vw); min-height: 5rem; }
 .evidence-card { border: 1px solid #c3c8d2; padding: .8rem; margin: .5rem 0; }
 .evidence-card .btn { margin-right: .4rem; }
+.case-form { display: flex; gap: .6rem; align-items: center; margin: .5rem 0; }
+.hint { color: #667085; font-size: .9rem; }
 </style>
